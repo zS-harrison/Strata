@@ -743,6 +743,9 @@ int main(int argc, char** argv) {
     tok.reserve(max_ctx + 8);
     DFly2 df(r);
     if (draft == "dfly2") {
+        size_t df_fr = 0, df_tot = 0;  // as the server does: the multi-GPU expert cache gives the drafter its VRAM back
+        HCK(hipMemGetInfo(&df_fr, &df_tot));
+        if (df_fr < ((size_t)512 << 20) && r.vcache_nslots > 0) r.vcache_release_vram((size_t)512 << 20);
         if (!df.init(err)) {
             fprintf(stderr, "dfly2: %s\n", err.c_str());
             return 1;
@@ -788,6 +791,7 @@ int main(int argc, char** argv) {
     r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
     std::vector<float> hl;
     int last_p0 = 0, last_T = 0;
+    r.vc_prompt = true;  // prompt forwards: the static expert table, so prompt arithmetic does not depend on the cache
     while (done < T0) {
         int T = std::min(r.Tc, T0 - done);
         if (!r.forward_chunk(tok.data(), done, T, err)) {
@@ -813,6 +817,7 @@ int main(int argc, char** argv) {
         }
         fprintf(stderr, "[prefill] %d/%d tokens, %.2f s, %.1f tok/s\n", done, T0, now_s() - t0, done / (now_s() - t0));
     }
+    r.vc_prompt = false;
     r.pf_eng_tok = nullptr;
     r.pf_eng_total = 0;
     double t_pf = now_s() - t0;

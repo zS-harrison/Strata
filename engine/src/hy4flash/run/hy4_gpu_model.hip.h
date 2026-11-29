@@ -412,6 +412,13 @@ inline void hy4_setenv(const char* k, const char* v, int) {
 #endif
 }
 
+// Multi-GPU adaptive expert cache (HY4_VCACHE_MULTI, default on): with peer GPUs the KV starts small and grows like on a single card, and the
+// primary GPU fills the VRAM the not-yet-needed KV leaves with cache slabs for RAM experts (Runner::vcache_alloc_multi); KV growth reclaims them.
+inline bool hy4_vcache_multi_on() {
+    const char* e = getenv("HY4_VCACHE_MULTI");
+    return !e || atoi(e) != 0;
+}
+
 inline double wddm_vram_floor_gb(size_t total_bytes) {
     const double tot_gib = (double)total_bytes / 1073741824.0;
 #ifdef _WIN32
@@ -458,13 +465,14 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         kv_q8 = atoi(getenv("HY4_KV_Q8")) != 0;
     }
     const double kv_row_b = kv_q8 ? 656.0 : 1152.0;
-    // Elastic KV initial sizing on single discrete cards (< 44 GiB, i.e. <= 32 GB cards) so idle KV never starves hot experts on 4-32 GB cards:
+    // Elastic KV initial sizing on discrete cards (< 44 GiB, i.e. <= 32 GB cards) so idle KV never starves hot experts on 4-32 GB cards:
     //   <= 8 GB -> init 4096 (step 4096); 12 GB -> init 8192 (step 8192); 16..32 GB -> init 16384 (step 16384).
+    // Multi-GPU only with the multi-GPU expert cache, which uses the VRAM the idle KV leaves (and gives it back as the KV grows).
     // 48 GB cards (47.4 GiB >= 44 GiB) allocate full max_ctx KV directly without under-reserving (#6693).
     const double per_pos = 12.0 * kv_row_b + 12.0 * 512.0 + 12.0 * 64.0;
     int init_slots = max_ctx;
     int kv_step = 16384;
-    if (!multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
+    if ((!multi_gpu || hy4_vcache_multi_on()) && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
         const int target_init = (tot <= 9.0) ? 4096 : (tot <= 13.5 ? 8192 : 16384);
         kv_step = target_init;
         if (max_ctx > target_init) {

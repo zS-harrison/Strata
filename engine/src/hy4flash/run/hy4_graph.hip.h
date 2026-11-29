@@ -433,7 +433,7 @@ public:
             for (int e = 0; e < 512; ++e) {
                 const int gi = l * 512 + e;
                 if (g.experts[gi].tier != 2 || !cpu.resident(l, e)) continue;
-                if (gi < (int)vram_flag.size() && vram_flag[gi]) {
+                if (!vc_decode_only && gi < (int)vram_flag.size() && vram_flag[gi]) {
                     ++skipped_vcache;  // Already resident in AdaptiveExpertCache -> run directly from VRAM in group 0!
                     continue;
                 }
@@ -498,9 +498,9 @@ public:
                 for (int e = 0; e < 512; ++e) {
                     const int idx = l * 512 + e;
                     const ExpertRef& er = g.experts[idx];
-                    if (idx < (int)vram_flag.size() && vram_flag[idx]) {
+                    if (idx < (int)vram_flag.size() && vram_flag[idx] && (!vc_decode_only || er.tier < 2)) {
                         hp[e] = h_experts[idx];
-                        hp[e].pad = (gi == 0) ? 0 : 1;  // static VRAM or AdaptiveExpertCache: run once in group 0!
+                        hp[e].pad = (gi == 0) ? 0 : 1;  // static VRAM or AdaptiveExpertCache: run once in group 0! (multi-GPU cache: static only)
                     } else if (er.tier == 3 || er.tier == 4 || pf_cpu_flag[idx]) {
                         hp[e].body_off = 0;
                         hp[e].dn_off = er.dn_off;
@@ -713,6 +713,53 @@ public:
     VProm vprom[VPROM_RING];
     bool vcache_frozen = false;       // frozen during --spec-check / --parity-m for deterministic verify comparison
     uint64_t vc_hits = 0, vc_misses = 0, vc_promotes = 0;
+    int vc_h2d_cap = -1;              // HY4_VCACHE_H2D: host->card promotions per layer call (-1: 8 while warming up, then 4; 0: only free card-side copies)
+    // Multi-GPU cache (vcache_alloc_multi): slabs on the primary hold RAM experts for decode/verify only. Prompt forwards (vc_prompt, set by
+    // the callers around their prompt loop) compute with d_experts_static and treat cached experts as RAM experts, so prompt arithmetic is
+    // exactly that of the static placement.
+    bool vc_decode_only = false;
+    bool vc_prompt = false;
+    ExpertDev* d_experts_static = nullptr;
+    size_t vc_keep_bytes = 0;         // VRAM the multi-GPU cache leaves free (HY4_VCACHE_KEEP_MB); also the KV-growth floor while slabs remain
+    size_t vc_last_released = 0;     // bytes the last vcache_release_vram freed (may not show in hipMemGetInfo yet with peer access)
+
+    // Peer GPUs: fill the primary's free VRAM above HY4_VCACHE_KEEP_MB (default 1024) with 384 MiB slabs of RAM-expert slots. The elastic KV
+    // leaves most of the reserve free at short contexts; kv_grow_to, pf_init and the drafter release tail slabs when they need the VRAM back.
+    // Returns true when slots were allocated (vcache_init then fills them).
+    bool vcache_alloc_multi() {
+        if (g.peers.empty() || g.vcache_nslots > 0 || !hy4_vcache_multi_on()) return false;
+        size_t slot = 0;
+        for (int l = 0; l < 41; ++l)
+            for (int e = 0; e < 512; ++e)
+                if (g.experts[l * 512 + e].tier == 2 && cpu.resident(l, e)) slot = std::max<size_t>(slot, cpu.view(l, e).body_bytes);
+        slot = (slot + 4095) & ~(size_t)4095;
+        if (slot == 0) return false;
+        const size_t keep = (size_t)(getenv("HY4_VCACHE_KEEP_MB") ? std::max(256, atoi(getenv("HY4_VCACHE_KEEP_MB"))) : 1024) << 20;
+        vc_keep_bytes = keep;
+        const int per_slab = (int)(((size_t)384 << 20) / slot);
+        const size_t slab = (size_t)per_slab * slot;
+        size_t fr = 0, tot = 0;
+        HCK(hipMemGetInfo(&fr, &tot));
+        while (fr >= keep + slab) {
+            void* p = nullptr;
+            if (hipMalloc(&p, slab) != hipSuccess) {
+                (void)hipGetLastError();
+                break;
+            }
+            g.vcache_slabs.push_back((uint8_t*)p);
+            HCK(hipMemGetInfo(&fr, &tot));
+        }
+        if (g.vcache_slabs.empty()) return false;
+        g.vcache_slot_bytes = slot;
+        g.vcache_slots_per_slab = per_slab;
+        g.vcache_nslots = (int)g.vcache_slabs.size() * per_slab;
+        vc_decode_only = true;
+        d_experts_static = dalloc<ExpertDev>(41 * 512);
+        HCK(hipMemcpy(d_experts_static, d_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyDeviceToDevice));
+        fprintf(stderr, "[vcache] multi-GPU: %d slots of %.2f MB (%.2f GB) on the primary for decode/verify, %.2f GiB left free\n",
+                g.vcache_nslots, slot / 1e6, (double)g.vcache_nslots * slot / 1e9, fr / 1073741824.0);
+        return true;
+    }
 
     void vcache_init() {
         vram_flag.assign(41 * 512, 0);
@@ -729,6 +776,7 @@ public:
         }
         if (getenv("HY4_VCACHE_DECAY")) vcache_decay = std::max(0.80, std::min(0.999, atof(getenv("HY4_VCACHE_DECAY"))));
         if (getenv("HY4_VCACHE_MAX_SWAPS")) vcache_max_swaps = std::max(0, std::min(VPROM_RING, atoi(getenv("HY4_VCACHE_MAX_SWAPS"))));
+        if (getenv("HY4_VCACHE_H2D")) vc_h2d_cap = std::max(0, std::min(VPROM_RING, atoi(getenv("HY4_VCACHE_H2D"))));
         vslots.assign(vcache_nslots, VSlot{});
         vslot_of.assign(41 * 512, -1);
         vscore.assign(41 * 512, 0.0);
@@ -915,7 +963,7 @@ public:
             if (!vprom[p].inflight) free_rp[n_free_rp++] = p;
         // Count how many candidates can use FREE D2D vs H2D
         int want_v = 0;
-        const int h2d_limit = in_warmup ? 8 : 4;
+        const int h2d_limit = vc_h2d_cap >= 0 ? vc_h2d_cap : (in_warmup ? 8 : 4);
         int h2d_cap = (gpu_scratch && gpu_e_off) ? std::min(h2d_limit, n_free_rp) : std::min(h2d_limit, n_free_rp);
         int h2d_want = 0;
         for (int ci = 0; ci < n_cands; ++ci) {
@@ -1019,6 +1067,7 @@ public:
     }
     // Reclaim tail vcache slabs back to the GPU allocator (down to 0 slabs if needed) for KV growth, DFly2, or on-demand Vision!
     bool vcache_release_vram(size_t need_free) {
+        vc_last_released = 0;
         if (g.vcache_slabs.empty() || g.vcache_slots_per_slab <= 0) return false;
         vcache_flush();
         HCK(hipDeviceSynchronize());
@@ -1026,7 +1075,9 @@ public:
         size_t freed_bytes = 0;
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
-        while (fr < need_free && !g.vcache_slabs.empty()) {
+        // Count the released bytes instead of re-measuring after each slab: with peer access enabled, ROCm hands VRAM freed by hipFree back
+        // to hipMemGetInfo only in deferred batches (hipMalloc reuses it at once), so a re-measuring loop would release every slab.
+        while (fr + freed_bytes < need_free && !g.vcache_slabs.empty()) {
             const int cut = (int)(g.vcache_slabs.size() - 1) * g.vcache_slots_per_slab;
             const int take = vcache_nslots - cut;
             for (int s = cut; s < vcache_nslots; ++s) {
@@ -1045,7 +1096,6 @@ public:
             vslots.resize(cut);
             ++freed_slabs;
             freed_bytes += (size_t)take * vcache_slot_bytes;
-            HCK(hipMemGetInfo(&fr, &tot));
         }
         if (freed_slabs > 0) {
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
@@ -1053,7 +1103,8 @@ public:
             fprintf(stderr, "[vcache] released %d slab(s) (%.2f GB) -> %d adaptive slots (%.2f GB) remain\n",
                     freed_slabs, freed_bytes / 1e9, vcache_nslots, (vcache_nslots * (double)vcache_slot_bytes) / 1e9);
         }
-        return fr >= need_free;
+        vc_last_released = freed_bytes;
+        return fr + freed_bytes >= need_free;
     }
     double t_cpu_wait = 0;  // host time spent waiting for the CPU experts after the GPU work was queued (layer sum)
 
@@ -1763,6 +1814,7 @@ public:
 #endif
         if (cuda_graph_on) fprintf(stderr, "[runner] %s Graph capture/replay enabled\n", HY4_CUDA ? "CUDA" : "HIP");
 #endif
+        if (hyb && vcache_alloc_multi()) vcache_init();  // last: the multi-GPU cache takes the VRAM every other buffer left
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
         fprintf(stderr, "[runner] kv cache %.2f GB (%s, init %d / ctx %d, chunk %d), device free %.1f GiB\n", kvbytes / 1e9, kv_q8 ? "Q8" : "FP16", kv_alloc_pos, max_ctx, Tc, fr / 1073741824.0);
@@ -2224,7 +2276,7 @@ public:
         for (int e = 0; e < 512; ++e) {
             if (ecnt[e] <= 0) continue;
             const int gi = ml * 512 + e;
-            if (vcache_nslots > 1 && vram_flag[gi]) continue;
+            if (vcache_nslots > 1 && vram_flag[gi] && !(vc_decode_only && vc_prompt)) continue;
             if (g.experts[gi].tier < 2) continue;
             if (do_tail && minr[e] >= tail_skip) continue;
             if (g.experts[gi].tier == 2 && cpu.resident(ml, e)) {
@@ -2322,11 +2374,12 @@ public:
         }
         // Build CPU pair mask and LAUNCH CPU POOL FIRST so CPU cores wake up immediately while host queues PCIe DMAs!
         int n_cpu_pairs = 0;
+        const bool vc_on = vcache_nslots > 0 && !(vc_decode_only && vc_prompt);  // prompt forwards: cached experts are RAM experts here too
         for (int t = 0; t < T; ++t) {
             for (int s = 0; s < 16; ++s) {
                 const size_t i = (size_t)t * 16 + s;
                 const int e = hidx_p[i];
-                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && g.experts[(size_t)ml * 512 + e].tier >= 2) ? 1 : 0;
+                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vc_on && vram_flag[ml * 512 + e]) && g.experts[(size_t)ml * 512 + e].tier >= 2) ? 1 : 0;
                 if (u && do_tail && minr[e] >= tail_skip) {
                     u = 0;
                     ++tail_skipped_pairs;
@@ -2523,7 +2576,7 @@ public:
                 std::vector<std::pair<const uint8_t*, int>> need;
                 need.reserve(256);
                 for (int e = 0; e < 512; ++e) {
-                    if (ecnt[e] > 0 && g.experts[ml * 512 + e].tier == 2 && !vram_flag[ml * 512 + e] && cpu.resident(ml, e)) {
+                    if (ecnt[e] > 0 && g.experts[ml * 512 + e].tier == 2 && (!vram_flag[ml * 512 + e] || vc_decode_only) && cpu.resident(ml, e)) {
                         CpuExpertView vw = cpu.view(ml, e);
                         if (vw.body) need.push_back({vw.body, e});
                     }
@@ -2577,7 +2630,7 @@ public:
                     for (int e = 0; e < 512; ++e) {
                         const int gi = ml * 512 + e;
                         tbl[e] = h_experts[gi];
-                        if (bi > 0 || !vram_flag[gi]) tbl[e].pad = 1;
+                        if (bi > 0 || !vram_flag[gi] || (vc_decode_only && g.experts[gi].tier >= 2)) tbl[e].pad = 1;
                     }
                     for (const auto& eo : batch_eo[bi]) {
                         tbl[eo.first].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eo.second) - (uint64_t)(uintptr_t)g.d_sec4;
@@ -2671,7 +2724,7 @@ public:
         HCK(hipEventRecord(ev_hyb, st));
         { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
         peers_launch(il, T);
-        { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, d_experts + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws); }
+        { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, (vc_decode_only && vc_prompt ? d_experts_static : d_experts) + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws); }
         const bool use_sh = lm_ok_m(T) && ml < (int)lm_sh.size() && lm_sh[ml].d_jobs;
         float* F3s = use_sh ? F3_dec : F3m;
         if (use_sh) {
@@ -2827,13 +2880,25 @@ public:
         const size_t peak_one = ns * row_b + (size_t)(target + 8) * 256 * 2 + (size_t)(target / 4 + 8) * 128 * 2;
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
-        const size_t floor_b = (size_t)(wddm_vram_floor_gb(tot) * 1e9);
-        const size_t need_vram = delta_per_layer * 12 + peak_one + std::max<size_t>((128ull << 20), floor_b);
+        // Free VRAM to keep after the growth. Multi-GPU cache: what the cache keeps free while it still has slabs; once it has given every slab
+        // back, only a small margin: the reserve was sized for the full-context KV, and the stock 2.15 GB floor would spill the last growth
+        // steps to host memory (the preallocated full KV runs with ~1.05 GiB free).
+        size_t floor_b = (size_t)(wddm_vram_floor_gb(tot) * 1e9);
+        if (vc_decode_only) floor_b = g.vcache_slabs.empty() ? ((size_t)256 << 20) : vc_keep_bytes;
+        size_t need_vram = delta_per_layer * 12 + peak_one + std::max<size_t>((128ull << 20), floor_b);
+        const size_t fr0 = fr;
         if (fr < need_vram) {
             vcache_release_vram(need_vram);
             HCK(hipMemGetInfo(&fr, &tot));
+            fr = std::max(fr, fr0 + vc_last_released);  // released slabs may not show in hipMemGetInfo yet (peer access): hipMalloc decides below
+            if (vc_decode_only && g.vcache_slabs.empty()) {
+                floor_b = (size_t)256 << 20;
+                need_vram = delta_per_layer * 12 + peak_one + floor_b;
+            }
         }
         if (fr < need_vram) {
+            fprintf(stderr, "[runner] KV growth %d -> %d positions needs %.2f GB free (%.2f GB floor); %.2f GB free (%.2f GB before releasing the expert cache): moving KV to host memory\n",
+                    kv_alloc_pos, target, need_vram / 1e9, floor_b / 1e9, fr / 1e9, fr0 / 1e9);
             kv_spill_to_host();
             return;
         }

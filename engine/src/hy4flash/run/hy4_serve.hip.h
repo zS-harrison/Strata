@@ -499,6 +499,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         int done = start;
         bool cancelled = false, failed = false;
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+        r.vc_prompt = true;  // prompt forwards: the static expert table, so prompt arithmetic does not depend on the cache
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
             if (!r.forward_chunk(tok.data(), done, T, err)) {
@@ -524,6 +525,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 break;
             }
         }
+        r.vc_prompt = false;
         if (failed) {
             proto("ERR forward: %s", err.c_str());
             return 1;
