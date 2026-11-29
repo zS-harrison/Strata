@@ -2276,7 +2276,14 @@ public:
             return;
         }
         // Decide how many highest-multiplicity missed experts to stream over PCIe into GPU concurrently with CPU:
-        // hardware-calibrated L / (L + k * R) split, with 100% GPU PCIe streaming for tiny partial spills (nc <= 8, zero TPS cliff!).
+        // hardware-calibrated L / (L + k * R) split for larger miss sets; up to 8 misses (a one-token step) take one side whole:
+        //   <= 2 MB in all (~0.1 ms of DMA): PCIe, as before;
+        //   more: the CPU pool. Hy4-Flash SQ-96 experts are 3.34 MB, so a one-token step streamed 5-8 of them (~0.8 ms of back-to-back DMA on 2x R9700)
+        //   on the critical path of every layer while the CPU pool idled; measured there (plain decode, HY4_DEC_PCIE_SHARE forcing the split for every
+        //   step): all on the CPU +43% / +50% (code / prose) against all over PCIe, the calibrated ~0.35 split +28%. Verify windows (more misses) keep
+        //   the calibrated split: all on the CPU made them slower.
+        size_t miss_bytes = 0;
+        for (int i = 0; i < nc; ++i) miss_bytes += cands[i].bytes;
         uint8_t gpu_shared[512] = {};
         uint32_t gpu_e_off[512];
         for (int e = 0; e < 512; ++e) gpu_e_off[e] = UINT32_MAX;
@@ -2289,7 +2296,7 @@ public:
         if (dec_pcie_share >= 0.0) {
             share_frac = dec_pcie_share;
         } else if (nc <= 8 && !has_cold_miss && pcie_ok) {
-            share_frac = 1.0;  // tiny partial spill (<= 8 misses): stream all over async PCIe DMA (< 0.15 ms) -> zero TPS cliff!
+            share_frac = miss_bytes <= ((size_t)2 << 20) ? 1.0 : 0.0;
         } else {
             share_frac = (dec_cal[cal_bkt].share >= 0.0) ? dec_cal[cal_bkt].share : base_share;
         }
