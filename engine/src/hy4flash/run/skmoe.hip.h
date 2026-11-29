@@ -1242,6 +1242,8 @@ __global__ void __launch_bounds__(256) k_moe_dn_i8_rdna4(const uint8_t* __restri
 #endif  // !HY4_CUDA
 #endif  // HY4_MMA
 
+// grid (M, MOE_D / 256): one column per thread (a decode step used to run all 1,536 columns x 16 slots in ONE block); each element still sums its
+// slots in slot order, so the result is the same bits.
 __global__ void k_moe_reduce(const float* __restrict__ y, float* __restrict__ z_out, __half* __restrict__ z_out_h,
                              const ExpertDev* __restrict__ ex, const int32_t* __restrict__ topk_idx, int accum) {
     const int t = blockIdx.x;
@@ -1251,7 +1253,8 @@ __global__ void k_moe_reduce(const float* __restrict__ y, float* __restrict__ z_
         act[threadIdx.x] = (ex && e >= 0 && e < MOE_E && ex[e].pad) ? 0 : 1;
     }
     __syncthreads();
-    for (int n = threadIdx.x; n < MOE_D; n += blockDim.x) {
+    const int n = blockIdx.y * blockDim.x + threadIdx.x;
+    if (n < MOE_D) {
         float a = accum ? z_out[(size_t)t * MOE_D + n] : 0.f;
 #pragma unroll
         for (int s = 0; s < MOE_TOPK; ++s)
@@ -1607,7 +1610,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
 #endif
     }
 #endif
-    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M, (MOE_D + 255) / 256), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
 }
 
 // simple reference path (any M); same arguments and workspace
@@ -1622,7 +1625,7 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
     hipLaunchKernelGGL(skd::k_moe_scatter, dim3((P + 255) / 256), dim3(256), 0, s, experts, topk_idx, P, w.off, w.fill, w.pairs);
     hipLaunchKernelGGL(skd::k_moe_gu_ref, dim3(MOE_D / 8, MOE_E), dim3(256), 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.h2);
     hipLaunchKernelGGL(skd::k_moe_dn_ref, dim3(MOE_D / 8, MOE_E), dim3(256), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.h2, w.y);
-    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, 0);
+    if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M, (MOE_D + 255) / 256), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, 0);
 }
 
 }  // namespace hy4
