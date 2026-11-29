@@ -106,11 +106,13 @@ public:
         return cy[b] / cn[b];
     }
     double tver(int m) const {  // verify ms for m tokens (with stale cold-start refresh so early cold-vcache m=8 never locks out large windows)
-        // Find most recently measured m' != m to derive a fresh scale anchor if tv[m] is missing or stale
+        // Find most recently measured m' != m to derive a fresh scale anchor if tv[m] is missing or stale. Excluding m itself matters when m is
+        // the only size measured so far: a one-off first-use stall there (e.g. 0.5 s on the first 3-token verify) must decay toward the plain-step
+        // prior instead of anchoring to itself, or the drafter proposes nothing (K'=0) for the rest of the generation.
         int ref_m = 0;
         long best_st = -1;
         for (int k = 2; k <= 8; ++k) {
-            if (tv[k] > 0 && tv_step[k] > best_st) { best_st = tv_step[k]; ref_m = k; }
+            if (k != m && tv[k] > 0 && tv_step[k] > best_st) { best_st = tv_step[k]; ref_m = k; }
         }
         const double est = (ref_m > 0) ? (tv[ref_m] * dm_scale(m) / dm_scale(ref_m))
                                        : ((tp > 0 ? tp : 30.0) * dm_scale(m));
@@ -485,7 +487,10 @@ public:
                 if (cn[b] > 200) { cn[b] *= 0.5; cy[b] *= 0.5; }
             }
             const double alpha = (tv_cnt[T] < 4 || S.spec_iters < 16) ? 0.5 : 0.3;
-            tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
+            // A size's first sample often carries one-time first-use costs (0.1-0.6 s on hybrid setups); capped at 2x the current estimate it
+            // cannot lock the drafter out of that size (choose_k would never measure it again). Later samples correct the estimate either way.
+            const double rec_ms = tv_cnt[T] == 0 ? std::min(tver_ms, 2.0 * tver(T)) : tver_ms;
+            tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * rec_ms : rec_ms;
             tv_step[T] = S.spec_iters;
             ++tv_cnt[T];
             S.t_verify += tver_ms;
