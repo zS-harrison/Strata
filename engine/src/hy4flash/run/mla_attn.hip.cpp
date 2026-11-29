@@ -295,6 +295,169 @@ __global__ void __launch_bounds__(256) k_attend_simple_q8(const __half* __restri
     *reinterpret_cast<__half2*>(o + 2 * tid) = __floats2half2_rn(acc0 * il, acc1 * il);
 }
 
+// ---- 2c. k_attend_simple_q8 for HG heads of one query per block (prompt chunks, any GPU) ---------------------------------------------------------------
+// The simple kernel runs one block per (head, query): each block reads the query's key rows again with byte loads (64 blocks per query on the SWA
+// layers). Here one block takes HG heads of the query and keeps the simple kernel's work assignment: thread j owns key base + j for the scores (the
+// same fp32 FMA chain per head, groups in order, then k_pe), the softmax runs the same reduction trees (wave butterfly, then the 8 waves in order),
+// and thread tid owns the output columns 2tid, 2tid+1 (keys in order). Every (head, query) therefore sees the same operations in the same order:
+// the output is bit-identical to k_attend_simple_q8. The key rows are read once per HG heads, with 16-byte loads; the next 64-dim group's bytes are
+// loaded before the current group's FMAs, and the value loop is unrolled x8 so the loads of 8 keys are in flight together (order of the sums unchanged).
+template <int HG>
+__global__ void __launch_bounds__(256) k_attend_q8_heads(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ ctx,
+                                                         MlaAttnArgs a) {
+    const int h0 = blockIdx.x * HG, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
+    __shared__ __align__(16) float qs[HG][MLA_ROW];
+    __shared__ __align__(16) float sp[256][HG];  // [key][head]
+    __shared__ int ssl[256];
+    __shared__ float red_m[HG][8], red_s[HG][8];
+    for (int i = tid; i < HG * MLA_ROW; i += 256) {
+        const int hh = i / MLA_ROW, c = i % MLA_ROW;
+        qs[hh][c] = __half2float(qa[((size_t)t * a.NH + h0 + hh) * MLA_ROW + c]);
+    }
+    __syncthreads();
+    const int p0_use = a.p0_dev ? *a.p0_dev : a.p0;
+    const int pos = mla_query_pos(a, t, p0_use);
+    int nk, lo = 0;
+    if (a.mode == MLA_CAUSAL) nk = pos + 1;
+    else if (a.mode == MLA_WINDOW) {
+        lo = max(0, pos - a.window + 1);
+        nk = pos - lo + 1;
+    } else nk = a.nkeys[t];
+
+    const uint8_t* base_b = reinterpret_cast<const uint8_t*>(cache);
+    float m[HG], l[HG], acc0[HG], acc1[HG];
+#pragma unroll
+    for (int hh = 0; hh < HG; ++hh) {
+        m[hh] = sinks[h0 + hh];
+        l[hh] = 1.0f;
+        acc0[hh] = acc1[hh] = 0.f;
+    }
+    for (int base = 0; base < nk; base += 256) {
+        const int j = base + tid;
+        float s[HG];
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) s[hh] = -INFINITY;
+        int slot = 0;
+        if (j < nk) {
+            const int lp = a.mode == MLA_CAUSAL ? j : (a.mode == MLA_WINDOW ? lo + j : a.keys[(size_t)t * a.kmax + j]);
+            slot = mla_tree_slot(a, t, lp);
+            const uint8_t* rb = base_b + (size_t)slot * MLA_ROW_Q8_BYTES;
+            const uint4 scu = *reinterpret_cast<const uint4*>(rb + 512);
+            const __half* rsc = reinterpret_cast<const __half*>(&scu);
+            float d[HG];
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) d[hh] = 0.f;
+            uint4 qn[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) qn[u] = reinterpret_cast<const uint4*>(rb)[u];
+            for (int g = 0; g < 8; ++g) {
+                const float sg = __half2float(rsc[g]);
+                uint4 qv[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) qv[u] = qn[u];
+                if (g < 7) {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) qn[u] = reinterpret_cast<const uint4*>(rb + (g + 1) * 64)[u];
+                }
+                const uint32_t* qw = reinterpret_cast<const uint32_t*>(qv);
+                float dg[HG];
+#pragma unroll
+                for (int hh = 0; hh < HG; ++hh) dg[hh] = 0.f;
+#pragma unroll
+                for (int i4 = 0; i4 < 16; ++i4) {
+                    const uint32_t wd = qw[i4];
+                    const float k0 = (float)(int8_t)(wd & 0xFFu), k1 = (float)(int8_t)((wd >> 8) & 0xFFu);
+                    const float k2 = (float)(int8_t)((wd >> 16) & 0xFFu), k3 = (float)(int8_t)(wd >> 24);
+#pragma unroll
+                    for (int hh = 0; hh < HG; ++hh) {
+                        const float4 q4 = *reinterpret_cast<const float4*>(&qs[hh][g * 64 + 4 * i4]);
+                        dg[hh] += q4.x * k0;
+                        dg[hh] += q4.y * k1;
+                        dg[hh] += q4.z * k2;
+                        dg[hh] += q4.w * k3;
+                    }
+                }
+#pragma unroll
+                for (int hh = 0; hh < HG; ++hh) d[hh] += dg[hh] * sg;
+            }
+            uint4 pev[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) pev[u] = reinterpret_cast<const uint4*>(rb + 528)[u];
+            const __half2* rpe = reinterpret_cast<const __half2*>(pev);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const __half2 kk = rpe[i];
+                const float kl = __low2float(kk), kh = __high2float(kk);
+#pragma unroll
+                for (int hh = 0; hh < HG; ++hh) d[hh] += qs[hh][512 + 2 * i] * kl + qs[hh][512 + 2 * i + 1] * kh;
+            }
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) s[hh] = d[hh] * a.scale;
+        }
+        ssl[tid] = slot;
+        // block max (exact in any order) and block sum (block_sum's tree: butterfly in the wave, then the 8 wave sums in order) for every head
+        float wmx[HG];
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) wmx[hh] = wave_max(s[hh]);
+        if (lane == 0) {
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) red_m[hh][wv] = wmx[hh];
+        }
+        __syncthreads();
+        float corr[HG], p[HG];
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) {
+            float tmax = red_m[hh][0];
+#pragma unroll
+            for (int i = 1; i < 8; ++i) tmax = fmaxf(tmax, red_m[hh][i]);
+            const float nm = fmaxf(m[hh], tmax);
+            corr[hh] = expf(m[hh] - nm);
+            p[hh] = (j < nk) ? expf(s[hh] - nm) : 0.f;
+            sp[tid][hh] = p[hh];
+            m[hh] = nm;
+        }
+        float wsm[HG];
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) wsm[hh] = wave_sum(p[hh]);
+        if (lane == 0) {
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) red_s[hh][wv] = wsm[hh];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) {
+            float psum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) psum += red_s[hh][i];
+            l[hh] = l[hh] * corr[hh] + psum;
+            acc0[hh] *= corr[hh];
+            acc1[hh] *= corr[hh];
+        }
+        const int cnt = min(256, nk - base);
+        const int g = tid >> 5;
+#pragma unroll 8
+        for (int jj = 0; jj < cnt; ++jj) {
+            const uint8_t* rb = base_b + (size_t)ssl[jj] * MLA_ROW_Q8_BYTES;
+            const int8_t* rq = reinterpret_cast<const int8_t*>(rb);
+            const float sg = __half2float(reinterpret_cast<const __half*>(rb + 512)[g]);
+            const float v0 = (float)rq[2 * tid] * sg, v1 = (float)rq[2 * tid + 1] * sg;
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) {
+                const float pj = sp[jj][hh];
+                acc0[hh] += pj * v0;
+                acc1[hh] += pj * v1;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int hh = 0; hh < HG; ++hh) {
+        const float il = 1.0f / l[hh];
+        __half* o = ctx + ((size_t)t * a.NH + h0 + hh) * MLA_KV_LORA;
+        *reinterpret_cast<__half2*>(o + 2 * tid) = __floats2half2_rn(acc0[hh] * il, acc1[hh] * il);
+    }
+}
+
 // ---- 3. simple attention: one block per (head, query) -------------------------------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) k_attend_simple(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ ctx,
                                                         MlaAttnArgs a) {
@@ -2236,7 +2399,10 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
     }
 #else
     if (a.kv_q8) {
-        hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
+        // prompt chunks: 8 heads per block (4 and 16 measured slower on gfx1201); decode / verify windows stay on the simple kernel (latency-bound,
+        // k_attend_q8_heads<1..4> measured no faster there). Both give the same bits.
+        if (a.M > 16) hipLaunchKernelGGL(k_attend_q8_heads<8>, dim3(a.NH / 8, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
+        else hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
         return;
     }
     if (!HY4_MMA || hy4_is_rdna2()) {
