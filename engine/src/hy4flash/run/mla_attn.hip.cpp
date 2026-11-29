@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(256) k_attend_simple_q8(const __half* __restri
     *reinterpret_cast<__half2*>(o + 2 * tid) = __floats2half2_rn(acc0 * il, acc1 * il);
 }
 
-// ---- 2c. k_attend_simple_q8 for HG heads of one query per block (prompt chunks, any GPU) ---------------------------------------------------------------
+// ---- 2c. k_attend_simple_q8 for HG heads of one query per block (prompt chunks HG = 8, verify windows 2, decode 1; any GPU) ------------------------------
 // The simple kernel runs one block per (head, query): each block reads the query's key rows again with byte loads (64 blocks per query on the SWA
 // layers). Here one block takes HG heads of the query and keeps the simple kernel's work assignment: thread j owns key base + j for the scores (the
 // same fp32 FMA chain per head, groups in order, then k_pe), the softmax runs the same reduction trees (wave butterfly, then the 8 waves in order),
@@ -2399,10 +2399,11 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
     }
 #else
     if (a.kv_q8) {
-        // prompt chunks: 8 heads per block (4 and 16 measured slower on gfx1201); decode / verify windows stay on the simple kernel (latency-bound,
-        // k_attend_q8_heads<1..4> measured no faster there). Both give the same bits.
+        // HG heads per block, measured on gfx1201: prompt chunks 8 (4 and 16 slower), verify windows (2..16 rows) 2, one-token decode 1. The simple kernel's byte
+        // loads and one-key-at-a-time value loop leave the few blocks of a decode step waiting on memory (decode 1.6-3.2x, verify 1.7-2.4x). Same bits in all cases.
         if (a.M > 16) hipLaunchKernelGGL(k_attend_q8_heads<8>, dim3(a.NH / 8, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
-        else hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
+        else if (a.M > 1) hipLaunchKernelGGL(k_attend_q8_heads<2>, dim3(a.NH / 2, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
+        else hipLaunchKernelGGL(k_attend_q8_heads<1>, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
         return;
     }
     if (!HY4_MMA || hy4_is_rdna2()) {
